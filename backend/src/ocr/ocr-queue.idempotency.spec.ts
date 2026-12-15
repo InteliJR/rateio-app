@@ -425,6 +425,101 @@ describe('OcrQueueService: idempotência e jobs concorrentes (banco falso)', () 
       expect(db.jobs).toHaveLength(1);
     });
 
+    // Cenário da revisão do #239: o reenfileiramento por troca de imagem zera `attempts`,
+    // e o token da execução é justamente `attempts`. Uma execução antiga (token 1, imagem
+    // antiga) volta a ter o mesmo token de uma execução nova (token 1, imagem nova).
+    // O que as distingue é a imagem: o `executionWhere` precisa conferi-la.
+    const stragglerScenario = async () => {
+      const { bill, job } = seed();
+      const gateA = deferred<any>();
+      const gateB = deferred<any>();
+      const gateC = deferred<any>();
+      ocrService.processImage
+        .mockReturnValueOnce(gateA.promise)
+        .mockReturnValueOnce(gateB.promise)
+        .mockReturnValueOnce(gateC.promise);
+
+      // A: token 1, lê a imagem antiga
+      const runA = queue.processPendingJobs();
+      await flush();
+
+      // O lock de A vence e B reivindica o job: token 2, ainda a imagem antiga
+      job.lockedAt = new Date(Date.now() - 10 * 60 * 1000);
+      const runB = queue.processPendingJobs();
+      await flush();
+      expect(job).toMatchObject({ attempts: 2, imageKey: OLD_KEY });
+
+      // A conta passa a apontar para a imagem nova; o resultado de B (antigo) chega,
+      // é descartado e o job volta à fila com `attempts` zerado
+      bill.imageKey = NEW_KEY;
+      bill.imageUrl = 'https://img.test/new.jpg';
+      bill.status = BillStatus.PENDING_OCR;
+      gateB.resolve(okResult('Resultado B (imagem antiga)'));
+      await runB;
+      expect(job).toMatchObject({
+        status: OcrJobStatus.PENDING,
+        attempts: 0,
+        imageKey: NEW_KEY,
+      });
+
+      // C reivindica o job: token 1 de novo, agora na imagem nova
+      const runC = queue.processPendingJobs();
+      await flush();
+      expect(job).toMatchObject({
+        status: OcrJobStatus.RUNNING,
+        attempts: 1,
+        imageKey: NEW_KEY,
+      });
+
+      return { bill, job, gateA, gateC, runA, runC };
+    };
+
+    it('execução antiga com o mesmo token, lendo outra imagem, não conclui nem reenfileira o job da execução nova (resultado)', async () => {
+      const { bill, job, gateA, gateC, runA, runC } = await stragglerScenario();
+
+      // A termina agora, tarde: token 1 sobre a imagem ANTIGA
+      gateA.resolve(okResult('Resultado de A (imagem antiga)'));
+      await runA;
+
+      // C segue dono do job e nada foi gravado em nome de A
+      expect(db.items).toHaveLength(0);
+      expect(bill.status).toBe(BillStatus.PENDING_OCR);
+      expect(job).toMatchObject({
+        status: OcrJobStatus.RUNNING,
+        attempts: 1,
+        imageKey: NEW_KEY,
+      });
+
+      gateC.resolve(okResult('Resultado de C (imagem nova)'));
+      await runC;
+
+      expect(db.items.map((i) => i.name)).toEqual([
+        'Resultado de C (imagem nova)',
+      ]);
+      expect(bill.status).toBe(BillStatus.REVIEWING);
+      expect(job.status).toBe(OcrJobStatus.COMPLETED);
+      expect(metrics.recordOcrCompleted).toHaveBeenCalledTimes(1);
+    });
+
+    it('execução antiga com o mesmo token, lendo outra imagem, não agenda retentativa do job da execução nova (falha tardia)', async () => {
+      const { job, gateA, gateC, runA, runC } = await stragglerScenario();
+
+      gateA.reject(new Error('falha tardia de A'));
+      await runA;
+
+      expect(job).toMatchObject({
+        status: OcrJobStatus.RUNNING,
+        attempts: 1,
+        imageKey: NEW_KEY,
+        lastError: null,
+      });
+      expect(metrics.recordOcrRetry).not.toHaveBeenCalled();
+
+      gateC.resolve(okResult('Resultado de C'));
+      await runC;
+      expect(job.status).toBe(OcrJobStatus.COMPLETED);
+    });
+
     it('falha final de uma imagem antiga não marca a conta como OCR_FAILED: reenfileira a nova', async () => {
       build({ OCR_QUEUE_MAX_ATTEMPTS: '1' });
       const { bill, job } = seed();

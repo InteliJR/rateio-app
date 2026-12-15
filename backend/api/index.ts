@@ -1,14 +1,17 @@
 import 'reflect-metadata';
 import express from 'express';
-import helmet from 'helmet';
 import { NestFactory } from '@nestjs/core';
-import { ValidationPipe } from '@nestjs/common';
 import { ExpressAdapter } from '@nestjs/platform-express';
 import { AppModule } from '../src/app.module';
+import { configureApp } from '../src/common/setup/app-setup';
+import { validateEnvAtBoot } from '../src/config/env.bootstrap';
 
 let cachedServer: ReturnType<typeof express> | null = null;
 
 async function createServer() {
+  // Em serverless lança em vez de encerrar o processo; a mensagem cita só os nomes
+  validateEnvAtBoot({ exitOnError: false });
+
   const server = express();
   server.set('trust proxy', 1);
   const adapter = new ExpressAdapter(server);
@@ -17,21 +20,7 @@ async function createServer() {
     bufferLogs: true,
   });
 
-  app.use(
-    helmet({
-      crossOriginResourcePolicy: { policy: 'cross-origin' },
-    }),
-  );
-
-  app.useGlobalPipes(
-    new ValidationPipe({
-      whitelist: true,
-      forbidNonWhitelisted: true,
-      transform: true,
-    }),
-  );
-
-  app.enableCors();
+  configureApp(app);
   await app.init();
 
   return server;
