@@ -219,6 +219,8 @@ export class FakeOcrDb {
         const row = db.bills.find((b) => matches(b, where));
         return row ? { ...row } : null;
       },
+      count: async ({ where }: Row = {}) =>
+        db.bills.filter((b) => matches(b, where)).length,
       update: async ({ where, data }: Row) => {
         const row = db.bills.find((b) => matches(b, where));
         if (!row) throw notFound();

@@ -83,7 +83,7 @@ export class OcrQueueService {
     });
 
     if (created.count === 1) {
-      this.metrics.recordOcrQueued();
+      this.recordQueued(options.tx);
       return {
         job: await client.ocrJob.findUniqueOrThrow({ where: { billId } }),
         enqueued: true,
@@ -118,7 +118,7 @@ export class OcrQueueService {
     });
 
     if (requeued.count === 1) {
-      this.metrics.recordOcrQueued();
+      this.recordQueued(options.tx);
       return {
         job: await client.ocrJob.findUniqueOrThrow({ where: { billId } }),
         enqueued: true,
@@ -140,6 +140,24 @@ export class OcrQueueService {
       job: await client.ocrJob.findUniqueOrThrow({ where: { billId } }),
       enqueued: false,
     };
+  }
+
+  /**
+   * Conta a leitura enfileirada, mas só quando NÃO há transação em andamento. Dentro
+   * de uma transação quem chama registra DEPOIS do commit, com `recordEnqueued()`:
+   * contar aqui incluiria a transação que sofre rollback (a perdedora de uma corrida
+   * de chave de idempotência), e o contador do baseline ficaria inflado justamente
+   * nos reenvios.
+   */
+  private recordQueued(tx: Prisma.TransactionClient | undefined) {
+    if (!tx) {
+      this.metrics.recordOcrQueued();
+    }
+  }
+
+  /** Registra, depois do commit, uma leitura enfileirada dentro de uma transação. */
+  recordEnqueued() {
+    this.metrics.recordOcrQueued();
   }
 
   @Cron(CronExpression.EVERY_10_SECONDS)
@@ -375,10 +393,12 @@ export class OcrQueueService {
   }
 
   /**
-   * Condição para sair de RUNNING: `attempts` só aumenta no claim, então a igualdade
-   * prova que ninguém reivindicou o job depois desta execução. PENDING também vale
-   * (lock liberado por releaseStaleLocks sem novo claim) para não perder um
-   * resultado já pago.
+   * Condição para sair de RUNNING. A execução é identificada pelo par
+   * (`attempts`, `imageKey`): `attempts` aumenta no claim, mas é ZERADO quando o job
+   * volta à fila por troca de imagem ou recriação, então sozinho não basta (uma
+   * execução antiga, token 1, voltaria a casar com uma nova, também token 1). A
+   * imagem lida, gravada no claim, as distingue. PENDING também vale (lock liberado
+   * por releaseStaleLocks sem novo claim) para não perder um resultado já pago.
    */
   private executionWhere(
     jobId: string,
@@ -387,6 +407,7 @@ export class OcrQueueService {
     return {
       id: jobId,
       attempts: execution.token,
+      imageKey: execution.imageKey,
       status: { in: [OcrJobStatus.RUNNING, OcrJobStatus.PENDING] },
     };
   }

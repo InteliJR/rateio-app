@@ -4,6 +4,7 @@ import {
   ForbiddenException,
   BadRequestException,
 } from '@nestjs/common';
+import { createHash } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { StorageService } from '../storage/storage.service';
 import { OcrQueueService } from '../ocr/ocr-queue.service';
@@ -12,7 +13,7 @@ import {
   IdempotencyOperation,
   findIdempotentReplay,
   hashIdempotentRequest,
-  isUniqueViolation,
+  isIdempotencyKeyViolation,
 } from './bill-idempotency';
 import { CreateBillDto } from './dto/create-bill.dto';
 import { UpdateBillDto } from './dto/update-bill.dto';
@@ -194,6 +195,71 @@ export class BillsService {
     });
   }
 
+  /**
+   * Chamado DEPOIS do commit da transação que enfileirou a leitura. Só aqui a leitura
+   * existe de fato: registrar a métrica dentro da transação contaria também a
+   * perdedora de uma corrida de chave de idempotência, que sofre rollback.
+   */
+  private onEnqueueCommitted() {
+    this.ocrQueue.recordEnqueued();
+    this.triggerOcrProcessing();
+  }
+
+  /** SHA-256 dos bytes da foto enviada; sem o buffer (armazenamento em disco), não há hash. */
+  private hashContent(file: Express.Multer.File): string | undefined {
+    return file.buffer
+      ? createHash('sha256').update(file.buffer).digest('hex')
+      : undefined;
+  }
+
+  /**
+   * Roda a gravação que usa uma imagem RECÉM-ENVIADA ao S3 e, se nenhuma conta ficar
+   * apontando para ela, apaga o arquivo: ou o replay de uma chave venceu a corrida (a
+   * conta devolvida aponta para a imagem da vencedora), ou a gravação falhou. Sem isso o
+   * arquivo ficaria no bucket sem dono: custo de armazenamento silencioso a cada
+   * reenvio por timeout.
+   */
+  private async discardUploadIfUnused<T extends { imageKey: string | null }>(
+    imageKey: string,
+    save: () => Promise<T>,
+  ): Promise<T> {
+    let result: T;
+
+    try {
+      result = await save();
+    } catch (error) {
+      await this.deleteUploadIfUnused(imageKey);
+      throw error;
+    }
+
+    if (result.imageKey !== imageKey) {
+      await this.deleteUploadIfUnused(imageKey);
+    }
+
+    return result;
+  }
+
+  /**
+   * Melhor esforço: uma falha aqui nunca muda a resposta ao usuário, só deixa o arquivo
+   * para uma limpeza futura. Antes de apagar, confere que nenhuma conta aponta para ele
+   * (a gravação pode ter falhado depois de um commit que na verdade aconteceu).
+   */
+  private async deleteUploadIfUnused(imageKey: string): Promise<void> {
+    try {
+      const inUse = await this.prisma.bill.count({ where: { imageKey } });
+
+      if (inUse === 0) {
+        await this.storage.deleteFile(imageKey);
+      }
+    } catch (error) {
+      // Só o nome do erro: a mensagem pode citar a chave do arquivo
+      console.warn(
+        '[BillsService] Não foi possível apagar a imagem sem dono do S3:',
+        error instanceof Error ? error.name : 'erro desconhecido',
+      );
+    }
+  }
+
   async createImageUploadUrl(userId: string, dto: PresignedUploadDto) {
     return this.storage.createPresignedUploadUrl(
       'bills',
@@ -249,7 +315,9 @@ export class BillsService {
     userId: string,
     idempotency: IdempotencyContext | undefined,
   ) {
-    if (idempotency && isUniqueViolation(error)) {
+    // Só a violação da CHAVE de idempotência vale como corrida: outra constraint única
+    // (por exemplo a da reserva de crédito) é um erro e não pode virar "replay".
+    if (idempotency && isIdempotencyKeyViolation(error)) {
       const replay = await this.replayIdempotent(userId, idempotency);
       if (replay) {
         return replay;
@@ -321,7 +389,7 @@ export class BillsService {
     }
 
     if (created.enqueued) {
-      this.triggerOcrProcessing();
+      this.onEnqueueCommitted();
     }
 
     return {
@@ -394,7 +462,8 @@ export class BillsService {
       }
 
       // 2. Consultar a chave ANTES do upload ao S3 (evita enviar o arquivo de novo).
-      // O hash cobre só metadados (nome do estabelecimento, tipo e tamanho), não os bytes.
+      // O hash cobre os metadados (nome do estabelecimento, tipo e tamanho) e o SHA-256
+      // dos bytes: a mesma chave com a mesma foto é replay, com outra foto é 422.
       const idempotency = this.buildIdempotency(
         idempotencyKey,
         IDEMPOTENCY_OPERATIONS.CREATE_WITH_IMAGE,
@@ -402,6 +471,7 @@ export class BillsService {
           establishmentName: createBillDto.establishmentName,
           mimetype: file.mimetype,
           size: file.size,
+          contentSha256: this.hashContent(file),
         },
       );
       const replay = await this.replayIdempotent(userId, idempotency);
@@ -412,12 +482,16 @@ export class BillsService {
       // 3. Upload da imagem para S3
       const { key, url } = await this.storage.uploadFile(file, 'bills');
 
-      // 4. Criar a conta (PENDING_OCR) e enfileirar na mesma transação
-      return this.createBillWithImage(
-        userId,
-        { imageUrl: url, imageKey: key },
-        createBillDto.establishmentName,
-        idempotency,
+      // 4. Criar a conta (PENDING_OCR) e enfileirar na mesma transação. Se o replay
+      // de outra requisição vencer a corrida (ou a gravação falhar), a imagem recém-
+      // enviada fica sem dono e é apagada do S3.
+      return this.discardUploadIfUnused(key, () =>
+        this.createBillWithImage(
+          userId,
+          { imageUrl: url, imageKey: key },
+          createBillDto.establishmentName,
+          idempotency,
+        ),
       );
     }
 
@@ -588,7 +662,7 @@ export class BillsService {
     }
 
     if (attached.enqueued) {
-      this.triggerOcrProcessing();
+      this.onEnqueueCommitted();
     }
 
     return { ...attached.bill, message };
@@ -626,12 +700,17 @@ export class BillsService {
       throw new BadRequestException('Tamanho máximo: 10MB');
     }
 
-    // 2. Consultar a chave ANTES do upload ao S3. O hash cobre a conta e os
-    // metadados do arquivo (tipo e tamanho), não os bytes.
+    // 2. Consultar a chave ANTES do upload ao S3. O hash cobre a conta, os metadados do
+    // arquivo (tipo e tamanho) e o SHA-256 dos bytes: outra foto com a mesma chave é 422.
     const idempotency = this.buildIdempotency(
       idempotencyKey,
       IDEMPOTENCY_OPERATIONS.ATTACH_IMAGE,
-      { billId, mimetype: file.mimetype, size: file.size },
+      {
+        billId,
+        mimetype: file.mimetype,
+        size: file.size,
+        contentSha256: this.hashContent(file),
+      },
     );
     const replay = await this.replayIdempotent(userId, idempotency);
     if (replay) {
@@ -641,13 +720,16 @@ export class BillsService {
     // 3. Upload da imagem para o S3
     const { url, key } = await this.storage.uploadFile(file, 'bills');
 
-    // 4. Atualizar a conta com a imagem e enfileirar
-    return this.attachImageToBill(
-      billId,
-      userId,
-      { imageUrl: url, imageKey: key },
-      'Imagem enviada. OCR enfileirado para processamento.',
-      idempotency,
+    // 4. Atualizar a conta com a imagem e enfileirar. Se o replay de outra requisição
+    // vencer a corrida (ou a gravação falhar), a imagem recém-enviada é apagada.
+    return this.discardUploadIfUnused(key, () =>
+      this.attachImageToBill(
+        billId,
+        userId,
+        { imageUrl: url, imageKey: key },
+        'Imagem enviada. OCR enfileirado para processamento.',
+        idempotency,
+      ),
     );
   }
 
@@ -773,7 +855,7 @@ export class BillsService {
     }
 
     if (retried.enqueued) {
-      this.triggerOcrProcessing();
+      this.onEnqueueCommitted();
     }
 
     return {
