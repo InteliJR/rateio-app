@@ -22,8 +22,8 @@ import {
   AttachUploadedImageDto,
   PresignedUploadDto,
 } from './dto/presigned-upload.dto';
-import { CreateBillItemDto } from '../bill-items/dto/create-bill-item.dto';
-import { UpdateBillItemDto } from '../bill-items/dto/update-bill-item.dto';
+import { CreateBillItemDto } from './dto/create-bill-item.dto';
+import { UpdateBillItemDto } from './dto/update-bill-item.dto';
 import { BatchUpdateBillItemsDto } from './dto/update-bill.dto';
 import { FeesService } from '../fees/fees.service';
 import { CreateFeeDto } from '../fees/dto/create-fee.dto';
@@ -199,9 +199,14 @@ export class BillsService {
    * Chamado DEPOIS do commit da transação que enfileirou a leitura. Só aqui a leitura
    * existe de fato: registrar a métrica dentro da transação contaria também a
    * perdedora de uma corrida de chave de idempotência, que sofre rollback.
+   *
+   * A reserva do crédito (com a cobrança ligada) também vem aqui, fora da transação,
+   * como sempre foi: ela trava a linha do usuário (FOR UPDATE), que a transação da
+   * conta já segura pela chave estrangeira. Sem saldo, o erro sobe como antes.
    */
-  private onEnqueueCommitted() {
+  private async onEnqueueCommitted(userId: string, jobId: string) {
     this.ocrQueue.recordEnqueued();
+    await this.ocrQueue.reserveCredit(userId, jobId);
     this.triggerOcrProcessing();
   }
 
@@ -266,6 +271,7 @@ export class BillsService {
       userId,
       dto.filename,
       dto.mimeType,
+      dto.size,
     );
   }
 
@@ -350,7 +356,11 @@ export class BillsService {
     establishmentName: string | undefined,
     idempotency: IdempotencyContext | undefined,
   ) {
-    let created: { bill: Prisma.BillGetPayload<object>; enqueued: boolean };
+    let created: {
+      bill: Prisma.BillGetPayload<object>;
+      enqueued: boolean;
+      jobId: string;
+    };
 
     try {
       created = await this.prisma.$transaction(async (tx) => {
@@ -382,14 +392,14 @@ export class BillsService {
           });
         }
 
-        return { bill, enqueued };
+        return { bill, enqueued, jobId: job.id };
       });
     } catch (error) {
       return this.resolveIdempotentConflict(error, userId, idempotency);
     }
 
     if (created.enqueued) {
-      this.onEnqueueCommitted();
+      await this.onEnqueueCommitted(userId, created.jobId);
     }
 
     return {
@@ -624,7 +634,11 @@ export class BillsService {
     message: string,
     idempotency: IdempotencyContext | undefined,
   ) {
-    let attached: { bill: Prisma.BillGetPayload<object>; enqueued: boolean };
+    let attached: {
+      bill: Prisma.BillGetPayload<object>;
+      enqueued: boolean;
+      jobId: string;
+    };
 
     try {
       attached = await this.prisma.$transaction(async (tx) => {
@@ -655,14 +669,14 @@ export class BillsService {
           });
         }
 
-        return { bill, enqueued };
+        return { bill, enqueued, jobId: job.id };
       });
     } catch (error) {
       return this.resolveIdempotentConflict(error, userId, idempotency);
     }
 
     if (attached.enqueued) {
-      this.onEnqueueCommitted();
+      await this.onEnqueueCommitted(userId, attached.jobId);
     }
 
     return { ...attached.bill, message };
@@ -807,7 +821,11 @@ export class BillsService {
       throw new BadRequestException('Conta não possui imagem para reprocessar');
     }
 
-    let retried: { bill: Prisma.BillGetPayload<object>; enqueued: boolean };
+    let retried: {
+      bill: Prisma.BillGetPayload<object>;
+      enqueued: boolean;
+      jobId: string;
+    };
 
     try {
       retried = await this.prisma.$transaction(async (tx) => {
@@ -848,6 +866,7 @@ export class BillsService {
         return {
           bill: await tx.bill.findUniqueOrThrow({ where: { id: billId } }),
           enqueued,
+          jobId: job.id,
         };
       });
     } catch (error) {
@@ -855,7 +874,7 @@ export class BillsService {
     }
 
     if (retried.enqueued) {
-      this.onEnqueueCommitted();
+      await this.onEnqueueCommitted(userId, retried.jobId);
     }
 
     return {
@@ -1358,12 +1377,41 @@ export class BillsService {
       );
     }
 
-    const billItens = await this.prisma.billItem.findMany({
-      where: { billId: id },
-    });
+    const [billItens, participants] = await Promise.all([
+      this.prisma.billItem.findMany({
+        where: { billId: id },
+      }),
+      this.prisma.participant.findMany({
+        where: { billId: id },
+      }),
+    ]);
 
     if (billItens.length === 0) {
       throw new BadRequestException('Conta não possui itens para finalizar');
+    }
+
+    const validItemIds = new Set(billItens.map((item) => item.id));
+    const validParticipantIds = new Set(participants.map((p) => p.id));
+    const seenPairs = new Set<string>();
+
+    for (const division of finalizeBillDto.divisions) {
+      if (!validItemIds.has(division.billItemId)) {
+        throw new BadRequestException(
+          'Divisão referencia item inválido ou de outra conta',
+        );
+      }
+      if (!validParticipantIds.has(division.participantId)) {
+        throw new BadRequestException(
+          'Divisão referencia participante inválido ou de outra conta',
+        );
+      }
+      const pairKey = `${division.billItemId}:${division.participantId}`;
+      if (seenPairs.has(pairKey)) {
+        throw new BadRequestException(
+          'Divisão duplicada para o mesmo item e participante',
+        );
+      }
+      seenPairs.add(pairKey);
     }
 
     for (const item of billItens) {

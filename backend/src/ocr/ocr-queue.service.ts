@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { BillStatus, OcrJob, OcrJobStatus, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -6,6 +6,7 @@ import { MetricsService } from '../observability/metrics.service';
 import { OcrResultDto } from './dto/ocr-result.dto';
 import { OcrService } from './ocr.service';
 import { StorageService } from '../storage/storage.service';
+import { CreditsService } from '../credits/credits.service';
 
 // Identifica uma execução do job: `token` é o valor de `attempts` logo após o claim
 // e `imageKey` é a imagem que está sendo lida.
@@ -18,7 +19,7 @@ type PersistOutcome =
   | 'requeued_new_image';
 
 @Injectable()
-export class OcrQueueService {
+export class OcrQueueService implements OnModuleInit {
   private readonly logger = new Logger(OcrQueueService.name);
   private readonly maxConcurrency = Number(
     process.env.OCR_QUEUE_CONCURRENCY ?? 2,
@@ -38,12 +39,43 @@ export class OcrQueueService {
   );
   private activeWorkers = 0;
 
+  /**
+   * Enquanto estiver desligado, o ledger não é tocado pela fila: a cobrança só
+   * passa a valer depois de validada. Ligar por configuração, sem nova publicação.
+   */
+  private readonly creditsEnforced =
+    process.env.CREDITS_ENFORCEMENT_ENABLED === 'true';
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly ocrService: OcrService,
     private readonly metrics: MetricsService,
     private readonly storage: StorageService,
+    private readonly credits: CreditsService,
   ) {}
+
+  onModuleInit() {
+    this.avisarSePrazoDaReservaForCurto();
+  }
+
+  /**
+   * O prazo da reserva de crédito precisa cobrir o pior caso da fila, senão o
+   * crédito é devolvido com a leitura ainda rodando e a leitura sai de graça.
+   * A renovação a cada reivindicação já protege; este aviso existe para quem
+   * mexer nas configurações saber que elas estão ligadas.
+   */
+  private avisarSePrazoDaReservaForCurto() {
+    const piorCaso =
+      this.maxAttempts * this.lockTimeoutMs +
+      (this.maxAttempts - 1) * this.retryDelayMs;
+
+    if (this.credits.reservationTtl < piorCaso) {
+      this.logger.warn(
+        `CREDITS_RESERVATION_TTL_MS (${this.credits.reservationTtl}ms) é menor que o pior caso da fila (${piorCaso}ms). ` +
+          'A reserva é renovada a cada reivindicação, mas vale alinhar os dois valores.',
+      );
+    }
+  }
 
   /**
    * Enfileira a leitura de uma conta sem reiniciar um job ativo:
@@ -53,6 +85,10 @@ export class OcrQueueService {
    * - PENDING: mantém e apenas aponta para a imagem mais recente;
    * - RUNNING: não muda; o resultado é conferido quando o job terminar.
    * `enqueued` diz se há trabalho novo (criado ou recriado) e não apenas reaproveitado.
+   *
+   * Com a cobrança ligada, a reserva do crédito acontece aqui só quando NÃO há
+   * transação em andamento (como antes da idempotência). Dentro de uma transação
+   * (`tx`), quem chama reserva DEPOIS do commit, com `reserveCredit()`.
    */
   async enqueue(
     billId: string,
@@ -83,11 +119,12 @@ export class OcrQueueService {
     });
 
     if (created.count === 1) {
+      const job = await client.ocrJob.findUniqueOrThrow({ where: { billId } });
+      if (!options.tx) {
+        await this.reserveCredit(userId, job.id);
+      }
       this.recordQueued(options.tx);
-      return {
-        job: await client.ocrJob.findUniqueOrThrow({ where: { billId } }),
-        enqueued: true,
-      };
+      return { job, enqueued: true };
     }
 
     const requeueConditions: Prisma.OcrJobWhereInput[] = [
@@ -118,11 +155,12 @@ export class OcrQueueService {
     });
 
     if (requeued.count === 1) {
+      const job = await client.ocrJob.findUniqueOrThrow({ where: { billId } });
+      if (!options.tx) {
+        await this.reserveCredit(userId, job.id);
+      }
       this.recordQueued(options.tx);
-      return {
-        job: await client.ocrJob.findUniqueOrThrow({ where: { billId } }),
-        enqueued: true,
-      };
+      return { job, enqueued: true };
     }
 
     if (imageKey !== null) {
@@ -140,6 +178,21 @@ export class OcrQueueService {
       job: await client.ocrJob.findUniqueOrThrow({ where: { billId } }),
       enqueued: false,
     };
+  }
+
+  /**
+   * Reserva um crédito para o trabalho, só com a cobrança ligada. Uma reserva por
+   * trabalho: as retentativas automáticas reaproveitam a mesma e não cobram de novo.
+   *
+   * Tem de rodar FORA de transação, como a reserva sempre rodou: ela trava a linha do
+   * usuário (`SELECT ... FOR UPDATE`), e a transação que cria a conta já segura essa
+   * mesma linha pela chave estrangeira, então chamá-la lá dentro faria uma esperar a
+   * outra. Quem enfileira dentro de uma transação chama este método DEPOIS do commit.
+   */
+  async reserveCredit(userId: string, jobId: string): Promise<void> {
+    if (this.creditsEnforced) {
+      await this.credits.reserve(userId, jobId);
+    }
   }
 
   /**
@@ -266,6 +319,12 @@ export class OcrQueueService {
       throw error;
     }
 
+    if (this.creditsEnforced) {
+      // Cada reivindicação adia o vencimento da reserva. Enquanto o trabalho
+      // estiver andando, o crédito não é devolvido por tempo.
+      await this.credits.renewReservation(job.id);
+    }
+
     // `attempts` segue com o valor anterior ao claim (semântica de retentativa e das
     // métricas); `claimToken` é o valor novo e identifica esta execução.
     return {
@@ -326,6 +385,11 @@ export class OcrQueueService {
         );
         this.logJobMetric(job, queueWaitMs, jobStartedAt, 0, 'discarded');
         return;
+      }
+
+      if (this.creditsEnforced) {
+        // Leitura utilizável: só agora o crédito reservado é efetivamente gasto.
+        await this.credits.consume(job.id);
       }
 
       const durationMs = Date.now() - startedAt;
@@ -566,39 +630,53 @@ export class OcrQueueService {
       return;
     }
 
-    const finalized = await this.prisma.$transaction(async (tx) => {
-      const failed = await tx.ocrJob.updateMany({
-        where: this.executionWhere(jobId, execution),
-        data: {
-          status: OcrJobStatus.FAILED,
-          lockedAt: null,
-          finishedAt: new Date(),
-          lastError: errorMessage,
-        },
-      });
+    // `requeued_new_image`: a conta passou a apontar para outra imagem enquanto esta era
+    // lida. O job volta à fila com a imagem nova e a MESMA reserva de crédito continua.
+    const outcome = await this.prisma.$transaction(
+      async (
+        tx,
+      ): Promise<'ignored' | 'failed_final' | 'requeued_new_image'> => {
+        const failed = await tx.ocrJob.updateMany({
+          where: this.executionWhere(jobId, execution),
+          data: {
+            status: OcrJobStatus.FAILED,
+            lockedAt: null,
+            finishedAt: new Date(),
+            lastError: errorMessage,
+          },
+        });
 
-      if (failed.count === 0) {
-        return false;
-      }
+        if (failed.count === 0) {
+          return 'ignored';
+        }
 
-      // A conta só vira OCR_FAILED aqui, na falha final, e se ainda espera esta imagem
-      const billFailed = await tx.bill.updateMany({
-        where: {
-          id: billId,
-          status: BillStatus.PENDING_OCR,
-          imageKey: execution.imageKey,
-        },
-        data: { status: BillStatus.OCR_FAILED },
-      });
+        // A conta só vira OCR_FAILED aqui, na falha final, e se ainda espera esta imagem
+        const billFailed = await tx.bill.updateMany({
+          where: {
+            id: billId,
+            status: BillStatus.PENDING_OCR,
+            imageKey: execution.imageKey,
+          },
+          data: { status: BillStatus.OCR_FAILED },
+        });
 
-      if (billFailed.count === 0) {
-        await this.requeueIfImageChanged(tx, jobId, billId, execution.imageKey);
-      }
+        if (
+          billFailed.count === 0 &&
+          (await this.requeueIfImageChanged(
+            tx,
+            jobId,
+            billId,
+            execution.imageKey,
+          ))
+        ) {
+          return 'requeued_new_image';
+        }
 
-      return true;
-    });
+        return 'failed_final';
+      },
+    );
 
-    if (!finalized) {
+    if (outcome === 'ignored') {
       this.logger.warn(
         `OCR failure for bill ${billId} ignored: job was claimed by another execution.`,
       );
@@ -607,6 +685,34 @@ export class OcrQueueService {
 
     this.metrics.recordOcrFailed(durationMs, errorMessage);
     this.logger.error(`OCR failed for bill ${billId}: ${errorMessage}`);
+
+    if (outcome === 'failed_final') {
+      await this.releaseCredit(jobId, errorMessage);
+    }
+  }
+
+  /**
+   * Falha definitiva: o usuário não paga por uma leitura sem resultado. Só roda depois
+   * de a execução provar, na transação acima, que ainda é a dona do job: senão uma
+   * execução obsoleta devolveria o crédito de uma leitura que continua em andamento e
+   * a leitura nova sairia de graça. Se a devolução falhar, a reserva continua em
+   * aberto e vence sozinha; só o nome do erro vai para o log.
+   */
+  private async releaseCredit(jobId: string, errorMessage: string) {
+    if (!this.creditsEnforced) {
+      return;
+    }
+
+    try {
+      await this.credits.release(jobId, `Falha na leitura: ${errorMessage}`);
+    } catch (error) {
+      this.logger.error(
+        `CREDIT_RELEASE_FAILED ${JSON.stringify({
+          jobId,
+          errorName: error instanceof Error ? error.name : 'UnknownError',
+        })}`,
+      );
+    }
   }
 
   async getQueueSnapshot() {
