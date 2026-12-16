@@ -4,7 +4,6 @@ import {
   InternalServerErrorException,
   BadRequestException,
   ServiceUnavailableException,
-  Logger,
 } from '@nestjs/common';
 import OpenAI, {
   APIError,

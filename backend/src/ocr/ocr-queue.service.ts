@@ -1,12 +1,22 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
-import { BillStatus, OcrJobStatus } from '@prisma/client';
+import { BillStatus, OcrJob, OcrJobStatus, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { MetricsService } from '../observability/metrics.service';
 import { OcrResultDto } from './dto/ocr-result.dto';
 import { OcrService } from './ocr.service';
 import { StorageService } from '../storage/storage.service';
 import { CreditsService } from '../credits/credits.service';
+
+// Identifica uma execução do job: `token` é o valor de `attempts` logo após o claim
+// e `imageKey` é a imagem que está sendo lida.
+type OcrExecution = { token: number; imageKey: string | null };
+
+type PersistOutcome =
+  | 'saved'
+  | 'discarded_stale_execution'
+  | 'discarded_bill_changed'
+  | 'requeued_new_image';
 
 @Injectable()
 export class OcrQueueService implements OnModuleInit {
@@ -67,15 +77,71 @@ export class OcrQueueService implements OnModuleInit {
     }
   }
 
-  async enqueue(billId: string, userId: string) {
-    const job = await this.prisma.ocrJob.upsert({
-      where: { billId },
-      create: {
-        billId,
-        userId,
-        status: OcrJobStatus.PENDING,
-      },
-      update: {
+  /**
+   * Enfileira a leitura de uma conta sem reiniciar um job ativo:
+   * - sem job: cria;
+   * - FAILED: recria;
+   * - COMPLETED: recria só se a imagem mudou (ou em `reprocess`, pedido explícito);
+   * - PENDING: mantém e apenas aponta para a imagem mais recente;
+   * - RUNNING: não muda; o resultado é conferido quando o job terminar.
+   * `enqueued` diz se há trabalho novo (criado ou recriado) e não apenas reaproveitado.
+   *
+   * Com a cobrança ligada, a reserva do crédito acontece aqui só quando NÃO há
+   * transação em andamento (como antes da idempotência). Dentro de uma transação
+   * (`tx`), quem chama reserva DEPOIS do commit, com `reserveCredit()`.
+   */
+  async enqueue(
+    billId: string,
+    userId: string,
+    options: {
+      imageKey?: string | null;
+      reprocess?: boolean;
+      tx?: Prisma.TransactionClient;
+    } = {},
+  ): Promise<{ job: OcrJob; enqueued: boolean }> {
+    const client: Pick<Prisma.TransactionClient, 'ocrJob' | 'bill'> =
+      options.tx ?? this.prisma;
+    const imageKey =
+      options.imageKey !== undefined
+        ? options.imageKey
+        : ((
+            await client.bill.findUnique({
+              where: { id: billId },
+              select: { imageKey: true },
+            })
+          )?.imageKey ?? null);
+
+    // createMany + skipDuplicates (ON CONFLICT DO NOTHING) não derruba a transação
+    // quando o job já existe, ao contrário de um create que lança erro de unicidade.
+    const created = await client.ocrJob.createMany({
+      data: [{ billId, userId, status: OcrJobStatus.PENDING, imageKey }],
+      skipDuplicates: true,
+    });
+
+    if (created.count === 1) {
+      const job = await client.ocrJob.findUniqueOrThrow({ where: { billId } });
+      if (!options.tx) {
+        await this.reserveCredit(userId, job.id);
+      }
+      this.recordQueued(options.tx);
+      return { job, enqueued: true };
+    }
+
+    const requeueConditions: Prisma.OcrJobWhereInput[] = [
+      { status: OcrJobStatus.FAILED },
+    ];
+    if (options.reprocess) {
+      requeueConditions.push({ status: OcrJobStatus.COMPLETED });
+    } else if (imageKey !== null) {
+      requeueConditions.push({
+        status: OcrJobStatus.COMPLETED,
+        OR: [{ imageKey: null }, { imageKey: { not: imageKey } }],
+      });
+    }
+
+    const requeued = await client.ocrJob.updateMany({
+      where: { billId, OR: requeueConditions },
+      data: {
         userId,
         status: OcrJobStatus.PENDING,
         attempts: 0,
@@ -84,15 +150,66 @@ export class OcrQueueService implements OnModuleInit {
         finishedAt: null,
         lastError: null,
         availableAt: new Date(),
+        imageKey,
       },
     });
 
-    if (this.creditsEnforced) {
-      // Reserva antes de processar. Uma reserva por trabalho, então as
-      // retentativas automáticas reaproveitam a mesma e não cobram de novo.
-      await this.credits.reserve(userId, job.id);
+    if (requeued.count === 1) {
+      const job = await client.ocrJob.findUniqueOrThrow({ where: { billId } });
+      if (!options.tx) {
+        await this.reserveCredit(userId, job.id);
+      }
+      this.recordQueued(options.tx);
+      return { job, enqueued: true };
     }
 
+    if (imageKey !== null) {
+      await client.ocrJob.updateMany({
+        where: {
+          billId,
+          status: OcrJobStatus.PENDING,
+          OR: [{ imageKey: null }, { imageKey: { not: imageKey } }],
+        },
+        data: { imageKey },
+      });
+    }
+
+    return {
+      job: await client.ocrJob.findUniqueOrThrow({ where: { billId } }),
+      enqueued: false,
+    };
+  }
+
+  /**
+   * Reserva um crédito para o trabalho, só com a cobrança ligada. Uma reserva por
+   * trabalho: as retentativas automáticas reaproveitam a mesma e não cobram de novo.
+   *
+   * Tem de rodar FORA de transação, como a reserva sempre rodou: ela trava a linha do
+   * usuário (`SELECT ... FOR UPDATE`), e a transação que cria a conta já segura essa
+   * mesma linha pela chave estrangeira, então chamá-la lá dentro faria uma esperar a
+   * outra. Quem enfileira dentro de uma transação chama este método DEPOIS do commit.
+   */
+  async reserveCredit(userId: string, jobId: string): Promise<void> {
+    if (this.creditsEnforced) {
+      await this.credits.reserve(userId, jobId);
+    }
+  }
+
+  /**
+   * Conta a leitura enfileirada, mas só quando NÃO há transação em andamento. Dentro
+   * de uma transação quem chama registra DEPOIS do commit, com `recordEnqueued()`:
+   * contar aqui incluiria a transação que sofre rollback (a perdedora de uma corrida
+   * de chave de idempotência), e o contador do baseline ficaria inflado justamente
+   * nos reenvios.
+   */
+  private recordQueued(tx: Prisma.TransactionClient | undefined) {
+    if (!tx) {
+      this.metrics.recordOcrQueued();
+    }
+  }
+
+  /** Registra, depois do commit, uma leitura enfileirada dentro de uma transação. */
+  recordEnqueued() {
     this.metrics.recordOcrQueued();
   }
 
@@ -180,22 +297,26 @@ export class OcrQueueService implements OnModuleInit {
       return null;
     }
 
-    const updated = await this.prisma.ocrJob.updateMany({
-      where: {
-        id: job.id,
-        status: OcrJobStatus.PENDING,
-      },
-      data: {
-        status: OcrJobStatus.RUNNING,
-        attempts: { increment: 1 },
-        lockedAt: new Date(),
-        startedAt: new Date(),
-        lastError: null,
-      },
-    });
-
-    if (updated.count === 0) {
-      return null;
+    let claimed: OcrJob;
+    try {
+      // Reivindicação atômica: só um processador vence; o outro não encontra o job PENDING.
+      claimed = await this.prisma.ocrJob.update({
+        where: { id: job.id, status: OcrJobStatus.PENDING },
+        data: {
+          status: OcrJobStatus.RUNNING,
+          attempts: { increment: 1 },
+          lockedAt: new Date(),
+          startedAt: new Date(),
+          lastError: null,
+          // A imagem lida é a que a conta aponta agora
+          imageKey: job.bill.imageKey ?? job.imageKey,
+        },
+      });
+    } catch (error) {
+      if ((error as { code?: string }).code === 'P2025') {
+        return null;
+      }
+      throw error;
     }
 
     if (this.creditsEnforced) {
@@ -204,7 +325,14 @@ export class OcrQueueService implements OnModuleInit {
       await this.credits.renewReservation(job.id);
     }
 
-    return job;
+    // `attempts` segue com o valor anterior ao claim (semântica de retentativa e das
+    // métricas); `claimToken` é o valor novo e identifica esta execução.
+    return {
+      ...job,
+      attempts: claimed.attempts - 1,
+      claimToken: claimed.attempts,
+      imageKey: claimed.imageKey,
+    };
   }
 
   private async runJob(job: {
@@ -212,10 +340,16 @@ export class OcrQueueService implements OnModuleInit {
     billId: string;
     attempts: number;
     availableAt: Date;
+    imageKey?: string | null;
+    claimToken?: number;
     bill: { id: string; imageUrl: string | null; imageKey: string | null };
   }) {
     const jobStartedAt = Date.now();
     const queueWaitMs = jobStartedAt - job.availableAt.getTime();
+    const execution: OcrExecution = {
+      token: job.claimToken ?? job.attempts + 1,
+      imageKey: job.imageKey !== undefined ? job.imageKey : job.bill.imageKey,
+    };
     const imageUrl = await this.getProcessableImageUrl(job.bill);
 
     if (!imageUrl) {
@@ -225,6 +359,7 @@ export class OcrQueueService implements OnModuleInit {
         'Bill has no image URL for OCR.',
         false,
         0,
+        execution,
       );
       this.logJobMetric(job, queueWaitMs, jobStartedAt, 0, 'failed');
       return;
@@ -237,7 +372,20 @@ export class OcrQueueService implements OnModuleInit {
       const ocrResult = await this.ocrService.processImage(imageUrl, {
         jobId: job.id,
       });
-      await this.persistOcrResult(job.billId, ocrResult);
+      const outcome = await this.persistOcrResult(
+        job.id,
+        job.billId,
+        execution,
+        ocrResult,
+      );
+
+      if (outcome !== 'saved') {
+        this.logger.warn(
+          `OCR result for bill ${job.billId} discarded (${outcome}).`,
+        );
+        this.logJobMetric(job, queueWaitMs, jobStartedAt, 0, 'discarded');
+        return;
+      }
 
       if (this.creditsEnforced) {
         // Leitura utilizável: só agora o crédito reservado é efetivamente gasto.
@@ -246,16 +394,6 @@ export class OcrQueueService implements OnModuleInit {
 
       const durationMs = Date.now() - startedAt;
       this.metrics.recordOcrCompleted(durationMs);
-
-      await this.prisma.ocrJob.update({
-        where: { id: job.id },
-        data: {
-          status: OcrJobStatus.COMPLETED,
-          lockedAt: null,
-          finishedAt: new Date(),
-          lastError: null,
-        },
-      });
 
       this.logger.log(
         `OCR completed for bill ${job.billId} in ${durationMs}ms.`,
@@ -279,6 +417,7 @@ export class OcrQueueService implements OnModuleInit {
         errorMessage,
         shouldRetry,
         durationMs,
+        execution,
       );
       this.logJobMetric(job, queueWaitMs, jobStartedAt, 0, 'failed');
     }
@@ -290,7 +429,7 @@ export class OcrQueueService implements OnModuleInit {
     queueWaitMs: number,
     jobStartedAt: number,
     items: number,
-    status: 'completed' | 'failed',
+    status: 'completed' | 'failed' | 'discarded',
   ) {
     this.logger.log(
       `OCR_METRIC ${JSON.stringify({
@@ -317,17 +456,80 @@ export class OcrQueueService implements OnModuleInit {
     return bill.imageUrl;
   }
 
-  private async persistOcrResult(
+  /**
+   * Condição para sair de RUNNING. A execução é identificada pelo par
+   * (`attempts`, `imageKey`): `attempts` aumenta no claim, mas é ZERADO quando o job
+   * volta à fila por troca de imagem ou recriação, então sozinho não basta (uma
+   * execução antiga, token 1, voltaria a casar com uma nova, também token 1). A
+   * imagem lida, gravada no claim, as distingue. PENDING também vale (lock liberado
+   * por releaseStaleLocks sem novo claim) para não perder um resultado já pago.
+   */
+  private executionWhere(
+    jobId: string,
+    execution: OcrExecution,
+  ): Prisma.OcrJobWhereInput {
+    return {
+      id: jobId,
+      attempts: execution.token,
+      imageKey: execution.imageKey,
+      status: { in: [OcrJobStatus.RUNNING, OcrJobStatus.PENDING] },
+    };
+  }
+
+  // Se a conta passou a apontar para outra imagem enquanto esta era lida, o job volta
+  // para a fila com a imagem nova (e o resultado antigo não é gravado).
+  private async requeueIfImageChanged(
+    tx: Prisma.TransactionClient,
+    jobId: string,
     billId: string,
+    processedImageKey: string | null,
+  ): Promise<boolean> {
+    const bill = await tx.bill.findUnique({
+      where: { id: billId },
+      select: { status: true, imageKey: true },
+    });
+
+    if (
+      !bill ||
+      bill.status !== BillStatus.PENDING_OCR ||
+      bill.imageKey === processedImageKey
+    ) {
+      return false;
+    }
+
+    await tx.ocrJob.updateMany({
+      where: { id: jobId },
+      data: {
+        status: OcrJobStatus.PENDING,
+        attempts: 0,
+        lockedAt: null,
+        startedAt: null,
+        finishedAt: null,
+        lastError: null,
+        availableAt: new Date(),
+        imageKey: bill.imageKey,
+      },
+    });
+
+    return true;
+  }
+
+  private async persistOcrResult(
+    jobId: string,
+    billId: string,
+    execution: OcrExecution,
     ocrResult: Awaited<ReturnType<OcrService['processImage']>>,
-  ) {
+  ): Promise<PersistOutcome> {
     if (!OcrResultDto.validateOcrResult(ocrResult)) {
-      await this.prisma.bill.update({
-        where: { id: billId },
-        data: {
-          status: BillStatus.OCR_FAILED,
-          ocrRawText: ocrResult.rawText,
+      // A conta só vira OCR_FAILED na falha final (failJob), nunca enquanto
+      // houver retentativa. Aqui só guarda o texto bruto para diagnóstico.
+      await this.prisma.bill.updateMany({
+        where: {
+          id: billId,
+          status: BillStatus.PENDING_OCR,
+          imageKey: execution.imageKey,
         },
+        data: { ocrRawText: ocrResult.rawText },
       });
 
       throw new Error('OCR returned invalid structured data.');
@@ -342,15 +544,29 @@ export class OcrQueueService implements OnModuleInit {
       totalPrice: item.totalPrice,
     }));
 
-    await this.prisma.$transaction(async (tx) => {
-      await tx.billItem.deleteMany({ where: { billId } });
+    return this.prisma.$transaction(async (tx): Promise<PersistOutcome> => {
+      // Gravação única: só quem ainda é o dono da execução conclui o job
+      const completed = await tx.ocrJob.updateMany({
+        where: this.executionWhere(jobId, execution),
+        data: {
+          status: OcrJobStatus.COMPLETED,
+          lockedAt: null,
+          finishedAt: new Date(),
+          lastError: null,
+        },
+      });
 
-      if (items.length > 0) {
-        await tx.billItem.createMany({ data: items });
+      if (completed.count === 0) {
+        return 'discarded_stale_execution';
       }
 
-      await tx.bill.update({
-        where: { id: billId },
+      // O resultado só vale para a imagem certa e para uma conta ainda aguardando OCR
+      const billUpdated = await tx.bill.updateMany({
+        where: {
+          id: billId,
+          status: BillStatus.PENDING_OCR,
+          imageKey: execution.imageKey,
+        },
         data: {
           status: BillStatus.REVIEWING,
           ocrRawText: ocrResult.rawText,
@@ -358,6 +574,25 @@ export class OcrQueueService implements OnModuleInit {
           establishmentName: ocrResult.establishmentName,
         },
       });
+
+      if (billUpdated.count === 0) {
+        return (await this.requeueIfImageChanged(
+          tx,
+          jobId,
+          billId,
+          execution.imageKey,
+        ))
+          ? 'requeued_new_image'
+          : 'discarded_bill_changed';
+      }
+
+      await tx.billItem.deleteMany({ where: { billId } });
+
+      if (items.length > 0) {
+        await tx.billItem.createMany({ data: items });
+      }
+
+      return 'saved';
     });
   }
 
@@ -367,12 +602,11 @@ export class OcrQueueService implements OnModuleInit {
     errorMessage: string,
     shouldRetry: boolean,
     durationMs: number,
+    execution: OcrExecution,
   ) {
     if (shouldRetry) {
-      this.metrics.recordOcrRetry();
-
-      await this.prisma.ocrJob.update({
-        where: { id: jobId },
+      const rescheduled = await this.prisma.ocrJob.updateMany({
+        where: this.executionWhere(jobId, execution),
         data: {
           status: OcrJobStatus.PENDING,
           lockedAt: null,
@@ -381,38 +615,104 @@ export class OcrQueueService implements OnModuleInit {
         },
       });
 
+      if (rescheduled.count === 0) {
+        this.logger.warn(
+          `OCR retry for bill ${billId} skipped: job was claimed by another execution.`,
+        );
+        return;
+      }
+
+      this.metrics.recordOcrRetry();
+
       this.logger.warn(
         `OCR failed for bill ${billId}. Scheduled retry. Error: ${errorMessage}`,
       );
       return;
     }
 
-    if (this.creditsEnforced) {
-      // Falha definitiva: o usuário não paga por uma leitura sem resultado.
-      await this.credits.release(jobId, `Falha na leitura: ${errorMessage}`);
+    // `requeued_new_image`: a conta passou a apontar para outra imagem enquanto esta era
+    // lida. O job volta à fila com a imagem nova e a MESMA reserva de crédito continua.
+    const outcome = await this.prisma.$transaction(
+      async (
+        tx,
+      ): Promise<'ignored' | 'failed_final' | 'requeued_new_image'> => {
+        const failed = await tx.ocrJob.updateMany({
+          where: this.executionWhere(jobId, execution),
+          data: {
+            status: OcrJobStatus.FAILED,
+            lockedAt: null,
+            finishedAt: new Date(),
+            lastError: errorMessage,
+          },
+        });
+
+        if (failed.count === 0) {
+          return 'ignored';
+        }
+
+        // A conta só vira OCR_FAILED aqui, na falha final, e se ainda espera esta imagem
+        const billFailed = await tx.bill.updateMany({
+          where: {
+            id: billId,
+            status: BillStatus.PENDING_OCR,
+            imageKey: execution.imageKey,
+          },
+          data: { status: BillStatus.OCR_FAILED },
+        });
+
+        if (
+          billFailed.count === 0 &&
+          (await this.requeueIfImageChanged(
+            tx,
+            jobId,
+            billId,
+            execution.imageKey,
+          ))
+        ) {
+          return 'requeued_new_image';
+        }
+
+        return 'failed_final';
+      },
+    );
+
+    if (outcome === 'ignored') {
+      this.logger.warn(
+        `OCR failure for bill ${billId} ignored: job was claimed by another execution.`,
+      );
+      return;
     }
-
-    await this.prisma.$transaction(async (tx) => {
-      await tx.bill.update({
-        where: { id: billId },
-        data: {
-          status: BillStatus.OCR_FAILED,
-        },
-      });
-
-      await tx.ocrJob.update({
-        where: { id: jobId },
-        data: {
-          status: OcrJobStatus.FAILED,
-          lockedAt: null,
-          finishedAt: new Date(),
-          lastError: errorMessage,
-        },
-      });
-    });
 
     this.metrics.recordOcrFailed(durationMs, errorMessage);
     this.logger.error(`OCR failed for bill ${billId}: ${errorMessage}`);
+
+    if (outcome === 'failed_final') {
+      await this.releaseCredit(jobId, errorMessage);
+    }
+  }
+
+  /**
+   * Falha definitiva: o usuário não paga por uma leitura sem resultado. Só roda depois
+   * de a execução provar, na transação acima, que ainda é a dona do job: senão uma
+   * execução obsoleta devolveria o crédito de uma leitura que continua em andamento e
+   * a leitura nova sairia de graça. Se a devolução falhar, a reserva continua em
+   * aberto e vence sozinha; só o nome do erro vai para o log.
+   */
+  private async releaseCredit(jobId: string, errorMessage: string) {
+    if (!this.creditsEnforced) {
+      return;
+    }
+
+    try {
+      await this.credits.release(jobId, `Falha na leitura: ${errorMessage}`);
+    } catch (error) {
+      this.logger.error(
+        `CREDIT_RELEASE_FAILED ${JSON.stringify({
+          jobId,
+          errorName: error instanceof Error ? error.name : 'UnknownError',
+        })}`,
+      );
+    }
   }
 
   async getQueueSnapshot() {

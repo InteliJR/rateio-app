@@ -4,9 +4,17 @@ import {
   ForbiddenException,
   BadRequestException,
 } from '@nestjs/common';
+import { createHash } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { StorageService } from '../storage/storage.service';
 import { OcrQueueService } from '../ocr/ocr-queue.service';
+import {
+  IDEMPOTENCY_OPERATIONS,
+  IdempotencyOperation,
+  findIdempotentReplay,
+  hashIdempotentRequest,
+  isIdempotencyKeyViolation,
+} from './bill-idempotency';
 import { CreateBillDto } from './dto/create-bill.dto';
 import { UpdateBillDto } from './dto/update-bill.dto';
 import { FinalizeBillDto } from './dto/finalize-bill.dto';
@@ -159,6 +167,12 @@ const buildFeeDistribution = (
   return distributeEvenly(round2(Number(fee.value)), feePayers);
 };
 
+type IdempotencyContext = {
+  key: string;
+  operation: IdempotencyOperation;
+  requestHash: string;
+};
+
 @Injectable()
 export class BillsService {
   constructor(
@@ -181,6 +195,76 @@ export class BillsService {
     });
   }
 
+  /**
+   * Chamado DEPOIS do commit da transação que enfileirou a leitura. Só aqui a leitura
+   * existe de fato: registrar a métrica dentro da transação contaria também a
+   * perdedora de uma corrida de chave de idempotência, que sofre rollback.
+   *
+   * A reserva do crédito (com a cobrança ligada) também vem aqui, fora da transação,
+   * como sempre foi: ela trava a linha do usuário (FOR UPDATE), que a transação da
+   * conta já segura pela chave estrangeira. Sem saldo, o erro sobe como antes.
+   */
+  private async onEnqueueCommitted(userId: string, jobId: string) {
+    this.ocrQueue.recordEnqueued();
+    await this.ocrQueue.reserveCredit(userId, jobId);
+    this.triggerOcrProcessing();
+  }
+
+  /** SHA-256 dos bytes da foto enviada; sem o buffer (armazenamento em disco), não há hash. */
+  private hashContent(file: Express.Multer.File): string | undefined {
+    return file.buffer
+      ? createHash('sha256').update(file.buffer).digest('hex')
+      : undefined;
+  }
+
+  /**
+   * Roda a gravação que usa uma imagem RECÉM-ENVIADA ao S3 e, se nenhuma conta ficar
+   * apontando para ela, apaga o arquivo: ou o replay de uma chave venceu a corrida (a
+   * conta devolvida aponta para a imagem da vencedora), ou a gravação falhou. Sem isso o
+   * arquivo ficaria no bucket sem dono: custo de armazenamento silencioso a cada
+   * reenvio por timeout.
+   */
+  private async discardUploadIfUnused<T extends { imageKey: string | null }>(
+    imageKey: string,
+    save: () => Promise<T>,
+  ): Promise<T> {
+    let result: T;
+
+    try {
+      result = await save();
+    } catch (error) {
+      await this.deleteUploadIfUnused(imageKey);
+      throw error;
+    }
+
+    if (result.imageKey !== imageKey) {
+      await this.deleteUploadIfUnused(imageKey);
+    }
+
+    return result;
+  }
+
+  /**
+   * Melhor esforço: uma falha aqui nunca muda a resposta ao usuário, só deixa o arquivo
+   * para uma limpeza futura. Antes de apagar, confere que nenhuma conta aponta para ele
+   * (a gravação pode ter falhado depois de um commit que na verdade aconteceu).
+   */
+  private async deleteUploadIfUnused(imageKey: string): Promise<void> {
+    try {
+      const inUse = await this.prisma.bill.count({ where: { imageKey } });
+
+      if (inUse === 0) {
+        await this.storage.deleteFile(imageKey);
+      }
+    } catch (error) {
+      // Só o nome do erro: a mensagem pode citar a chave do arquivo
+      console.warn(
+        '[BillsService] Não foi possível apagar a imagem sem dono do S3:',
+        error instanceof Error ? error.name : 'erro desconhecido',
+      );
+    }
+  }
+
   async createImageUploadUrl(userId: string, dto: PresignedUploadDto) {
     return this.storage.createPresignedUploadUrl(
       'bills',
@@ -191,10 +275,144 @@ export class BillsService {
     );
   }
 
+  /**
+   * Replay de uma operação idempotente: devolve a conta atual quando a chave já foi
+   * usada com a mesma requisição (422 se foi usada com outra). Sem chave, não faz nada.
+   */
+  private async replayIdempotent(
+    userId: string,
+    idempotency: IdempotencyContext | undefined,
+  ) {
+    if (!idempotency) {
+      return null;
+    }
+
+    const record = await findIdempotentReplay(
+      this.prisma,
+      userId,
+      idempotency.key,
+      idempotency.operation,
+      idempotency.requestHash,
+    );
+
+    if (!record) {
+      return null;
+    }
+
+    const bill = await this.prisma.bill.findUnique({
+      where: { id: record.billId },
+    });
+
+    if (!bill) {
+      return null;
+    }
+
+    return {
+      ...bill,
+      message: 'Requisição repetida: resultado anterior devolvido.',
+      idempotentReplay: true,
+    };
+  }
+
+  // Duas requisições simultâneas com a mesma chave: a perdedora recebe violação de
+  // unicidade, e então devolve o resultado da vencedora.
+  private async resolveIdempotentConflict(
+    error: unknown,
+    userId: string,
+    idempotency: IdempotencyContext | undefined,
+  ) {
+    // Só a violação da CHAVE de idempotência vale como corrida: outra constraint única
+    // (por exemplo a da reserva de crédito) é um erro e não pode virar "replay".
+    if (idempotency && isIdempotencyKeyViolation(error)) {
+      const replay = await this.replayIdempotent(userId, idempotency);
+      if (replay) {
+        return replay;
+      }
+    }
+
+    throw error;
+  }
+
+  private buildIdempotency(
+    key: string | undefined,
+    operation: IdempotencyOperation,
+    payload: Record<string, string | number | null | undefined>,
+  ): IdempotencyContext | undefined {
+    if (!key) {
+      return undefined;
+    }
+
+    return {
+      key,
+      operation,
+      requestHash: hashIdempotentRequest(operation, payload),
+    };
+  }
+
+  // Cria a conta, o job e o registro da chave na mesma transação
+  private async createBillWithImage(
+    userId: string,
+    image: { imageUrl: string; imageKey: string },
+    establishmentName: string | undefined,
+    idempotency: IdempotencyContext | undefined,
+  ) {
+    let created: {
+      bill: Prisma.BillGetPayload<object>;
+      enqueued: boolean;
+      jobId: string;
+    };
+
+    try {
+      created = await this.prisma.$transaction(async (tx) => {
+        const bill = await tx.bill.create({
+          data: {
+            userId,
+            imageUrl: image.imageUrl,
+            imageKey: image.imageKey,
+            status: BillStatus.PENDING_OCR,
+            establishmentName,
+          },
+        });
+
+        const { job, enqueued } = await this.ocrQueue.enqueue(bill.id, userId, {
+          imageKey: image.imageKey,
+          tx,
+        });
+
+        if (idempotency) {
+          await tx.idempotencyKey.create({
+            data: {
+              userId,
+              key: idempotency.key,
+              operation: idempotency.operation,
+              requestHash: idempotency.requestHash,
+              billId: bill.id,
+              ocrJobId: job.id,
+            },
+          });
+        }
+
+        return { bill, enqueued, jobId: job.id };
+      });
+    } catch (error) {
+      return this.resolveIdempotentConflict(error, userId, idempotency);
+    }
+
+    if (created.enqueued) {
+      await this.onEnqueueCommitted(userId, created.jobId);
+    }
+
+    return {
+      ...created.bill,
+      message: 'Conta criada. OCR enfileirado para processamento.',
+    };
+  }
+
   private async enqueueUploadedImageBill(
     userId: string,
     imageKey: string,
     establishmentName?: string,
+    idempotencyKey?: string,
   ) {
     if (!this.storage.isOwnedObjectKey(imageKey, 'bills', userId)) {
       throw new BadRequestException(
@@ -202,24 +420,24 @@ export class BillsService {
       );
     }
 
+    const idempotency = this.buildIdempotency(
+      idempotencyKey,
+      IDEMPOTENCY_OPERATIONS.CREATE_WITH_IMAGE,
+      { imageKey, establishmentName },
+    );
+    const replay = await this.replayIdempotent(userId, idempotency);
+    if (replay) {
+      return replay;
+    }
+
     const imageUrl = await this.storage.getFileUrl(imageKey);
-    const bill = await this.prisma.bill.create({
-      data: {
-        userId,
-        imageUrl,
-        imageKey,
-        status: BillStatus.PENDING_OCR,
-        establishmentName,
-      },
-    });
 
-    await this.ocrQueue.enqueue(bill.id, userId);
-    this.triggerOcrProcessing();
-
-    return {
-      ...bill,
-      message: 'Conta criada. OCR enfileirado para processamento.',
-    };
+    return this.createBillWithImage(
+      userId,
+      { imageUrl, imageKey },
+      establishmentName,
+      idempotency,
+    );
   }
 
   /**
@@ -229,12 +447,14 @@ export class BillsService {
     file: Express.Multer.File | undefined,
     userId: string,
     createBillDto: CreateBillDto,
+    idempotencyKey?: string,
   ) {
     if (createBillDto.imageKey) {
       return this.enqueueUploadedImageBill(
         userId,
         createBillDto.imageKey,
         createBillDto.establishmentName,
+        idempotencyKey,
       );
     }
 
@@ -251,27 +471,38 @@ export class BillsService {
         throw new BadRequestException('Tamanho máximo: 10MB');
       }
 
-      // 2. Upload da imagem para S3
+      // 2. Consultar a chave ANTES do upload ao S3 (evita enviar o arquivo de novo).
+      // O hash cobre os metadados (nome do estabelecimento, tipo e tamanho) e o SHA-256
+      // dos bytes: a mesma chave com a mesma foto é replay, com outra foto é 422.
+      const idempotency = this.buildIdempotency(
+        idempotencyKey,
+        IDEMPOTENCY_OPERATIONS.CREATE_WITH_IMAGE,
+        {
+          establishmentName: createBillDto.establishmentName,
+          mimetype: file.mimetype,
+          size: file.size,
+          contentSha256: this.hashContent(file),
+        },
+      );
+      const replay = await this.replayIdempotent(userId, idempotency);
+      if (replay) {
+        return replay;
+      }
+
+      // 3. Upload da imagem para S3
       const { key, url } = await this.storage.uploadFile(file, 'bills');
 
-      // 3. Criar registro da conta (status: PENDING_OCR)
-      const bill = await this.prisma.bill.create({
-        data: {
+      // 4. Criar a conta (PENDING_OCR) e enfileirar na mesma transação. Se o replay
+      // de outra requisição vencer a corrida (ou a gravação falhar), a imagem recém-
+      // enviada fica sem dono e é apagada do S3.
+      return this.discardUploadIfUnused(key, () =>
+        this.createBillWithImage(
           userId,
-          imageUrl: url,
-          imageKey: key,
-          status: BillStatus.PENDING_OCR,
-          establishmentName: createBillDto.establishmentName,
-        },
-      });
-
-      await this.ocrQueue.enqueue(bill.id, userId);
-      this.triggerOcrProcessing();
-
-      return {
-        ...bill,
-        message: 'Conta criada. OCR enfileirado para processamento.',
-      };
+          { imageUrl: url, imageKey: key },
+          createBillDto.establishmentName,
+          idempotency,
+        ),
+      );
     }
 
     // Fluxo manual (sem imagem)
@@ -395,10 +626,71 @@ export class BillsService {
     }
   }
 
+  // Troca a imagem da conta, volta para PENDING_OCR e enfileira na mesma transação
+  private async attachImageToBill(
+    billId: string,
+    userId: string,
+    image: { imageUrl: string; imageKey: string },
+    message: string,
+    idempotency: IdempotencyContext | undefined,
+  ) {
+    let attached: {
+      bill: Prisma.BillGetPayload<object>;
+      enqueued: boolean;
+      jobId: string;
+    };
+
+    try {
+      attached = await this.prisma.$transaction(async (tx) => {
+        const bill = await tx.bill.update({
+          where: { id: billId },
+          data: {
+            imageUrl: image.imageUrl,
+            imageKey: image.imageKey,
+            status: BillStatus.PENDING_OCR,
+          },
+        });
+
+        const { job, enqueued } = await this.ocrQueue.enqueue(bill.id, userId, {
+          imageKey: image.imageKey,
+          tx,
+        });
+
+        if (idempotency) {
+          await tx.idempotencyKey.create({
+            data: {
+              userId,
+              key: idempotency.key,
+              operation: idempotency.operation,
+              requestHash: idempotency.requestHash,
+              billId: bill.id,
+              ocrJobId: job.id,
+            },
+          });
+        }
+
+        return { bill, enqueued, jobId: job.id };
+      });
+    } catch (error) {
+      return this.resolveIdempotentConflict(error, userId, idempotency);
+    }
+
+    if (attached.enqueued) {
+      await this.onEnqueueCommitted(userId, attached.jobId);
+    }
+
+    return { ...attached.bill, message };
+  }
+
   /**
    * Upload de imagem para conta existente + OCR
    */
-  async uploadImage(billId: string, file: Express.Multer.File, userId: string) {
+  async uploadImage(
+    billId: string,
+    file: Express.Multer.File,
+    userId: string,
+    idempotencyKey?: string,
+  ) {
     const bill = await this.prisma.bill.findFirst({
       where: { id: billId, userId },
     });
@@ -422,32 +714,44 @@ export class BillsService {
       throw new BadRequestException('Tamanho máximo: 10MB');
     }
 
-    // 2. Upload da imagem para o S3
+    // 2. Consultar a chave ANTES do upload ao S3. O hash cobre a conta, os metadados do
+    // arquivo (tipo e tamanho) e o SHA-256 dos bytes: outra foto com a mesma chave é 422.
+    const idempotency = this.buildIdempotency(
+      idempotencyKey,
+      IDEMPOTENCY_OPERATIONS.ATTACH_IMAGE,
+      {
+        billId,
+        mimetype: file.mimetype,
+        size: file.size,
+        contentSha256: this.hashContent(file),
+      },
+    );
+    const replay = await this.replayIdempotent(userId, idempotency);
+    if (replay) {
+      return replay;
+    }
+
+    // 3. Upload da imagem para o S3
     const { url, key } = await this.storage.uploadFile(file, 'bills');
 
-    // 3. Atualizar conta com imagem e status pendente
-    const updatedBill = await this.prisma.bill.update({
-      where: { id: billId },
-      data: {
-        imageUrl: url,
-        imageKey: key,
-        status: BillStatus.PENDING_OCR,
-      },
-    });
-
-    await this.ocrQueue.enqueue(updatedBill.id, userId);
-    this.triggerOcrProcessing();
-
-    return {
-      ...updatedBill,
-      message: 'Imagem enviada. OCR enfileirado para processamento.',
-    };
+    // 4. Atualizar a conta com a imagem e enfileirar. Se o replay de outra requisição
+    // vencer a corrida (ou a gravação falhar), a imagem recém-enviada é apagada.
+    return this.discardUploadIfUnused(key, () =>
+      this.attachImageToBill(
+        billId,
+        userId,
+        { imageUrl: url, imageKey: key },
+        'Imagem enviada. OCR enfileirado para processamento.',
+        idempotency,
+      ),
+    );
   }
 
   async attachUploadedImage(
     billId: string,
     dto: AttachUploadedImageDto,
     userId: string,
+    idempotencyKey?: string,
   ) {
     const bill = await this.prisma.bill.findFirst({
       where: { id: billId, userId },
@@ -463,35 +767,48 @@ export class BillsService {
       );
     }
 
+    const idempotency = this.buildIdempotency(
+      idempotencyKey,
+      IDEMPOTENCY_OPERATIONS.ATTACH_IMAGE,
+      { billId, imageKey: dto.imageKey },
+    );
+    const replay = await this.replayIdempotent(userId, idempotency);
+    if (replay) {
+      return replay;
+    }
+
     const imageUrl = await this.storage.getFileUrl(dto.imageKey);
-    const updatedBill = await this.prisma.bill.update({
-      where: { id: billId },
-      data: {
-        imageUrl,
-        imageKey: dto.imageKey,
-        status: BillStatus.PENDING_OCR,
-      },
-    });
 
-    await this.ocrQueue.enqueue(updatedBill.id, userId);
-    this.triggerOcrProcessing();
-
-    return {
-      ...updatedBill,
-      message: 'Imagem enviada. OCR enfileirado para processamento.',
-    };
+    return this.attachImageToBill(
+      billId,
+      userId,
+      { imageUrl, imageKey: dto.imageKey },
+      'Imagem enviada. OCR enfileirado para processamento.',
+      idempotency,
+    );
   }
 
   /**
    * Reprocessar OCR de uma conta que falhou anteriormente
    */
-  async retryOcr(billId: string, userId: string) {
+  async retryOcr(billId: string, userId: string, idempotencyKey?: string) {
     const bill = await this.prisma.bill.findFirst({
       where: { id: billId, userId },
     });
 
     if (!bill) {
       throw new NotFoundException('Conta não encontrada');
+    }
+
+    // Replay antes de checar o status: depois do primeiro pedido a conta já não está em OCR_FAILED
+    const idempotency = this.buildIdempotency(
+      idempotencyKey,
+      IDEMPOTENCY_OPERATIONS.RETRY_OCR,
+      { billId },
+    );
+    const replay = await this.replayIdempotent(userId, idempotency);
+    if (replay) {
+      return replay;
     }
 
     if (bill.status !== BillStatus.OCR_FAILED) {
@@ -504,20 +821,64 @@ export class BillsService {
       throw new BadRequestException('Conta não possui imagem para reprocessar');
     }
 
-    // Remover itens existentes (pode haver itens parciais de tentativa anterior)
-    await this.prisma.billItem.deleteMany({ where: { billId } });
+    let retried: {
+      bill: Prisma.BillGetPayload<object>;
+      enqueued: boolean;
+      jobId: string;
+    };
 
-    // Resetar status para PENDING_OCR
-    const updatedBill = await this.prisma.bill.update({
-      where: { id: billId },
-      data: { status: BillStatus.PENDING_OCR },
-    });
+    try {
+      retried = await this.prisma.$transaction(async (tx) => {
+        // Atômico: só um pedido consegue tirar a conta de OCR_FAILED
+        const flipped = await tx.bill.updateMany({
+          where: { id: billId, userId, status: BillStatus.OCR_FAILED },
+          data: { status: BillStatus.PENDING_OCR },
+        });
 
-    await this.ocrQueue.enqueue(billId, userId);
-    this.triggerOcrProcessing();
+        if (flipped.count === 0) {
+          throw new BadRequestException(
+            'Reprocessamento OCR só é permitido para contas com status OCR_FAILED',
+          );
+        }
+
+        // Remover itens existentes (pode haver itens parciais de tentativa anterior)
+        await tx.billItem.deleteMany({ where: { billId } });
+
+        const { job, enqueued } = await this.ocrQueue.enqueue(billId, userId, {
+          imageKey: bill.imageKey ?? null,
+          reprocess: true,
+          tx,
+        });
+
+        if (idempotency) {
+          await tx.idempotencyKey.create({
+            data: {
+              userId,
+              key: idempotency.key,
+              operation: idempotency.operation,
+              requestHash: idempotency.requestHash,
+              billId,
+              ocrJobId: job.id,
+            },
+          });
+        }
+
+        return {
+          bill: await tx.bill.findUniqueOrThrow({ where: { id: billId } }),
+          enqueued,
+          jobId: job.id,
+        };
+      });
+    } catch (error) {
+      return this.resolveIdempotentConflict(error, userId, idempotency);
+    }
+
+    if (retried.enqueued) {
+      await this.onEnqueueCommitted(userId, retried.jobId);
+    }
 
     return {
-      ...updatedBill,
+      ...retried.bill,
       message: 'OCR reenfileirado para processamento.',
     };
   }
